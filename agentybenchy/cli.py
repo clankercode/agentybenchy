@@ -36,6 +36,28 @@ def _cmd_report(args) -> int:
     print(render_markdown(Report(rows=rows)))
     return 0
 
+def _cmd_check_adapter(args) -> int:
+    import tempfile
+    from .capabilities import requires_images, run_acceptance
+    from .adapters.claude import ClaudeAdapter
+    from .adapters.codex import CodexAdapter
+    from .adapters.fake import FakeAdapter
+    adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter,
+               "fake": lambda: FakeAdapter(plan=[])}[args.agent]()
+    print(f"adapter: {adapter.name}  version: {adapter.version()}  caps: {sorted(adapter.capabilities())}")
+    ok = True
+    try:
+        requires_images(adapter); print("declared images capability: OK")
+    except RuntimeError as e:
+        ok = False; print(f"declared images capability: MISSING ({e})")
+    with tempfile.TemporaryDirectory() as d:
+        results = run_acceptance(adapter, base_dir=d, mode=args.mode)
+    for name, passed in results.items():
+        print(f"  [{'PASS' if passed else 'FAIL'}] {name}")
+        ok = ok and passed
+    print("OVERALL:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="aby")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -48,7 +70,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("runs_dir", help="path to a runs/ base dir")
     r.set_defaults(func=_cmd_report)
 
-    # `run` and `check-adapter` are added in later tasks.
+    c = sub.add_parser("check-adapter", help="run live acceptance + capability checks for an agent")
+    c.add_argument("agent", choices=["claude", "codex", "fake"])
+    c.add_argument("--mode", choices=["session", "per-item"], default="session",
+                   help="which mode's sentinels the acceptance probe should require")
+    c.set_defaults(func=_cmd_check_adapter)
+
+    # `run` is added in a later task.
     return p
 
 def main(argv: list[str] | None = None) -> int:
