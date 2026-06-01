@@ -17,11 +17,12 @@ class AbyApp(App):
     """
     BINDINGS = [("q", "quit", "Quit")]
 
-    def __init__(self, benchmark, adapters, opts, driver=None):
+    def __init__(self, benchmark, adapters, opts, driver=None, opts_by_agent=None):
         super().__init__()
         self.benchmark = benchmark
         self.adapters = adapters            # list[(name, adapter)]
         self.opts = opts
+        self.opts_by_agent = opts_by_agent or {}
         self.obs = QueueObserver()
         names = tuple(name for name, _ in adapters)
         self.state = initial_state(getattr(benchmark, "name", "benchmark"), names)
@@ -42,7 +43,8 @@ class AbyApp(App):
         seq = SeqSource()                   # ONE shared sequencer -> globally monotonic seqs
         for _name, adapter in self.adapters:
             try:
-                self._results.append(run(self.benchmark, adapter, self.opts,
+                opts = self.opts_by_agent.get(_name, self.opts)
+                self._results.append(run(self.benchmark, adapter, opts,
                                          observer=self.obs, seq_source=seq))
             except Exception:
                 # run() already emitted an `error` event (reducer marks the agent finished);

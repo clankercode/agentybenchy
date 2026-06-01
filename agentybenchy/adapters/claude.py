@@ -20,6 +20,8 @@ class ClaudeAdapter(BaseAdapter):
                 "allow": [
                     "Read", "Glob", "Grep",
                     "Write(answers.jsonl)",
+                    "Write(probe/control_read.txt)", "Write(probe/net.txt)",
+                    "Write(probe/image.txt)",
                     "Bash(touch ready)", "Bash(touch done)", "Bash(mkdir -p turns)",
                     "Bash(touch turns/*)",
                     "Bash(python verify-answers.py)", "Bash(python3 verify-answers.py)",
@@ -27,7 +29,11 @@ class ClaudeAdapter(BaseAdapter):
                 # Scope reads to the work/ cwd and explicitly deny escaping to control/ (the answer
                 # key). The no_control_read acceptance check is the ultimate gate; confirm the exact
                 # path-glob syntax against the installed Claude version at implementation time.
-                "deny": ["WebFetch", "WebSearch", "Read(../**)", "Read(//**)", "Read(**/control/**)"],
+                "deny": [
+                    "WebFetch", "WebSearch",
+                    "Read(../**)", "Read(//**)", "Read(**/control/**)",
+                    "Write(../**)", "Write(//**)",
+                ],
             }
         }
         d = Path(work_dir) / ".claude"

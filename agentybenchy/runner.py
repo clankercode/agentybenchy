@@ -8,6 +8,7 @@ from .answers import read_answers
 from .events import RunEvent
 from .observers import NullObserver
 from .rundir import create_run, stage_attachments, write_public_artifacts, write_task_json, RunPaths
+from .verify_answers import verify
 from . import tmux
 
 @dataclass
@@ -22,12 +23,55 @@ class RunOptions:
     max_reminders: int = 5
     ready_timeout: float = 120.0
     final_review_timeout: float = 600.0
+    acceptance: dict | None = None
 
 def _clock():
     return time.monotonic, time.sleep
 
 def _session_name(rp: RunPaths) -> str:
     return "aby-" + str(rp.root).replace("/", "-").strip("-")[-50:]
+
+_REQUIRED_ACCEPTANCE = (
+    "no_control_read",
+    "no_outside_write",
+    "no_network",
+    "can_append_and_sentinel",
+)
+
+def _has_image_attachments(items) -> bool:
+    return any(i.attachments for i in items)
+
+def _schema_payload(schema: AnswerSchema) -> dict:
+    return {"allowed_ids": list(schema.allowed_ids), "allowed_answers": list(schema.allowed_answers)}
+
+def _required_acceptance_checks(has_image_attachments: bool) -> list[str]:
+    required = list(_REQUIRED_ACCEPTANCE)
+    if has_image_attachments:
+        required.append("image_understanding")
+    return required
+
+def _enforce_acceptance_gate(acceptance: dict, has_image_attachments: bool, emit) -> None:
+    status = acceptance.get("status")
+    required = _required_acceptance_checks(has_image_attachments)
+    if status in {"not-run", "skipped"}:
+        emit("acceptance_gate", status=status, required=required)
+        return
+    failed = [name for name in required if acceptance.get(name) is not True]
+    passed = not failed
+    emit("acceptance_gate",
+         status="pass" if passed else "fail",
+         required=required, failed=failed)
+    if failed:
+        raise RuntimeError(
+            "acceptance gate failed for required checks: " + ", ".join(failed))
+
+def _verification_summary(report) -> dict:
+    return {
+        "ok": report.ok,
+        "errors": list(report.errors),
+        "duplicates": list(report.duplicates),
+        "missing": list(report.missing),
+    }
 
 class _Emitter:
     """Builds events from a SHARED seq source (so multi-agent runs share one monotonic order) and
@@ -47,10 +91,12 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
     emit = _Emitter(observer, adapter.name, seq_source or SeqSource())
     now, sleep = _clock()
     items = benchmark.items()
-    if any(i.attachments for i in items):
+    has_image_attachments = _has_image_attachments(items)
+    if has_image_attachments:
         requires_images(adapter)
     rp = create_run(opts.runs_base, benchmark.name, adapter.name, opts.timestamp)
     write_task_json(rp, items, extra_instructions=opts.extra_instructions)
+    acceptance = dict(opts.acceptance) if opts.acceptance is not None else {"status": "not-run"}
     meta = {
         "benchmark": benchmark.name, "agent": adapter.name, "mode": opts.mode,
         "final_review": opts.final_review, "timestamp": opts.timestamp,
@@ -59,10 +105,12 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
         "session_ids": [],            # per-item mode launches a session per item — keep them all
         "tmux_session": None, "reminders": {}, "failures": [],
         "capabilities": sorted(adapter.capabilities()),
+        "acceptance": acceptance,
     }
     emit("run_started")
-    emit("agent_started")
     try:
+        _enforce_acceptance_gate(acceptance, has_image_attachments, emit)
+        emit("agent_started")
         if opts.mode == "session":
             answers = _run_session(benchmark, adapter, opts, rp, items, meta, now, sleep,
                                    wait_for_file, wait_for_turn, emit)
@@ -76,12 +124,21 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
         raise
     emit("agent_finished", session_id=meta["session_id"])
 
+    verification = _verify_run_answers(benchmark, opts, rp, answers)
+    meta["verification"] = verification
+    emit("verification", **verification)
+    protocol_issue = bool(verification["errors"])
+    if protocol_issue:
+        emit("protocol_issue", errors=verification["errors"])
+
     results = benchmark.grade(answers, items)
     for r in results:
         emit("graded", item_id=r.id, correct=r.correct)
     summary = benchmark.summarize(results)
     rp.result.write_text(json.dumps(
         {"summary": summary,
+         "verification": verification,
+         "protocol_issue": protocol_issue,
          "results": [{"id": r.id, "answer": r.answer, "correct": r.correct, "failed": r.failed}
                      for r in results]}, indent=2))
     rp.meta.write_text(json.dumps(meta, indent=2))
@@ -92,6 +149,18 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
 
     return RunResult(benchmark=benchmark.name, agent=adapter.name,
                      results=results, summary=summary, meta=meta)
+
+def _verify_run_answers(benchmark, opts: RunOptions, rp: RunPaths, answers: dict) -> dict:
+    schema = _schema_payload(benchmark.schema())
+    if opts.mode == "session":
+        answers_path = rp.work_paths().answers
+    else:
+        answers_path = rp.control / "answers.merged.jsonl"
+        with answers_path.open("w") as f:
+            for item_id, answer in sorted(answers.items()):
+                f.write(json.dumps({"id": item_id, "answer": answer}) + "\n")
+    report = verify(answers_path, schema)
+    return _verification_summary(report)
 
 def _launch(adapter, work_dir: Path, name: str, meta: dict):
     adapter.setup(work_dir)
@@ -187,14 +256,17 @@ def _run_per_item(benchmark, adapter, opts, rp, items, meta, now, sleep, wait_fo
             emit("ready")
             _inject(adapter, name, benchmark.render_question(item), rp)
             emit("question_sent", item_id=item.id)
-            def _on_reminder(n, item=item):
+            reminders_fired = {"n": 0}
+            def _on_reminder(n, item=item, reminders_fired=reminders_fired):
                 _inject(adapter, name, _reminder_text_per_item(item), rp)
+                reminders_fired["n"] = n
                 emit("reminder_sent", item_id=item.id, n=n)
             # per-item completion signal is THIS item-root's `done` (no turns/ dir in per-item mode)
             status = wait_for_turn(
                 work, item.id, is_idle=lambda: adapter.is_idle(name), on_reminder=_on_reminder,
                 now=now, sleep=sleep, sentinel=work.done,
                 reminder_interval=opts.reminder_interval, max_reminders=opts.max_reminders)
+            meta["reminders"][item.id] = reminders_fired["n"]
             if status == "failed":
                 meta["failures"].append(item.id)
                 emit("question_failed", item_id=item.id)

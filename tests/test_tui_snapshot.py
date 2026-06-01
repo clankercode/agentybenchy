@@ -17,7 +17,8 @@ CANNED = [
     RunEvent(5, "graded", agent="claude", item_id="01", data={"correct": True}),
 ]
 
-def test_tui_snapshot(snap_compare):
+def test_tui_snapshot(snap_compare, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
     app = AbyApp(StubBench(), adapters=[("claude", None)], opts=None)
     # driver pushes events but does NOT append a result, so the app stays open for the snapshot
     app._run_driver = lambda: [app.obs.on_event(e) for e in CANNED]

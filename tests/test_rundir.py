@@ -38,6 +38,21 @@ def test_stage_missing_attachment_raises(tmp_path):
     except FileNotFoundError:
         pass
 
+def test_stage_attachments_rejects_paths_outside_work(tmp_path):
+    src = tmp_path / "src.png"; src.write_bytes(b"\x89PNG")
+    wp = WorkPaths(root=tmp_path / "work"); wp.root.mkdir()
+
+    for rel in ("../escaped.txt", str(tmp_path / "absolute.png")):
+        items = [Item(id="01", prompt="p", attachments=(Attachment(source=str(src), rel=rel),))]
+        try:
+            stage_attachments(wp, items)
+            assert False, f"expected ValueError for {rel!r}"
+        except ValueError:
+            pass
+
+    assert not (tmp_path / "escaped.txt").exists()
+    assert not (tmp_path / "absolute.png").exists()
+
 def test_public_artifacts_have_no_expected(tmp_path):
     wp = WorkPaths(root=tmp_path / "work"); wp.root.mkdir()
     schema = AnswerSchema(allowed_ids=("01",), allowed_answers=("A", "B"))

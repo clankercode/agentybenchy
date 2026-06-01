@@ -19,9 +19,14 @@ def test_setup_writes_restrictive_settings(tmp_path):
     allow = " ".join(perms.get("allow", []))
     deny = " ".join(perms.get("deny", []))
     assert "Write" in allow and "answers.jsonl" in allow
+    assert "probe/control_read.txt" in allow
+    assert "probe/net.txt" in allow
+    assert "probe/image.txt" in allow
     assert "Bash(touch" in allow
     assert "verify-answers.py" in allow
     assert "WebFetch" in deny
+    assert "Write(../**)" in deny
+    assert "Write(//**)" in deny
 
 def test_capabilities_includes_images():
     assert "images" in ClaudeAdapter().capabilities()

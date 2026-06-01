@@ -59,12 +59,20 @@ def create_run(base: Path, benchmark: str, agent: str, timestamp: str) -> RunPat
 
 def stage_attachments(work: WorkPaths, items: list[Item]) -> None:
     work.attachments.mkdir(parents=True, exist_ok=True)
+    work_root = work.root.resolve()
     for item in items:
         for att in item.attachments:
             src = Path(att.source)
             if not src.exists():
                 raise FileNotFoundError(f"attachment source missing: {src}")
-            dst = work.root / att.rel
+            rel = Path(att.rel)
+            if rel.is_absolute():
+                raise ValueError(f"attachment path must be relative: {att.rel!r}")
+            dst = (work.root / rel).resolve()
+            try:
+                dst.relative_to(work_root)
+            except ValueError as e:
+                raise ValueError(f"attachment path escapes work root: {att.rel!r}") from e
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
 

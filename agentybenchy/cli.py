@@ -93,6 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="repeat each agent N times (for variance); reported as separate rows")
     rn.add_argument("--plain", action="store_true",
                     help="force the plain line sink instead of the Textual TUI")
+    rn.add_argument("--skip-acceptance", action="store_true",
+                    help="bypass mandatory adapter acceptance checks; records a skipped gate")
     rn.set_defaults(func=_cmd_run)
     return p
 
@@ -121,13 +123,31 @@ def _read_extra_instructions(path_or_empty: str) -> str:
         return ""
     return Path(path_or_empty).read_text()
 
-def _build_opts(args, mode, ts, extra_instructions):
+def _build_opts(args, mode, ts, extra_instructions, acceptance=None):
     from .runner import RunOptions
     return RunOptions(mode=mode, final_review=args.final_review,
                       extra_instructions=extra_instructions,
                       keep_attachments=args.keep_attachments,
                       runs_base=Path(args.runs_base), timestamp=ts,
-                      reminder_interval=args.reminder_interval, max_reminders=args.max_reminders)
+                      reminder_interval=args.reminder_interval, max_reminders=args.max_reminders,
+                      acceptance=acceptance)
+
+def _adapter_acceptance(args, adapters, mode: str) -> dict[str, dict]:
+    import sys
+    import tempfile
+    from .capabilities import run_acceptance
+    if args.skip_acceptance:
+        print(
+            "WARNING: --skip-acceptance bypasses mandatory adapter acceptance checks; "
+            "do not use for scored/trusted runs.",
+            file=sys.stderr,
+        )
+        return {name: {"status": "skipped"} for name, _adapter in adapters}
+    results = {}
+    for name, adapter in adapters:
+        with tempfile.TemporaryDirectory() as d:
+            results[name] = run_acceptance(adapter, base_dir=Path(d), mode=mode)
+    return results
 
 def _use_tui(args) -> bool:
     import sys
@@ -150,19 +170,24 @@ def _cmd_run(args) -> int:
     ts = args.timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     extra = _read_extra_instructions(args.extra_instructions)
     adapters = [(name, _make_adapter(name, args.fake_plan, mode)) for name in args.agent]
+    acceptance_by_agent = _adapter_acceptance(args, adapters, mode)
 
     if _use_tui(args):
         from .tui.app import AbyApp
         opts = _build_opts(args, mode, ts, extra)
-        results = AbyApp(bench, adapters, opts).run_blocking()   # launches Textual, returns results
+        opts_by_agent = {
+            name: _build_opts(args, mode, ts, extra, acceptance_by_agent[name])
+            for name, _adapter in adapters
+        }
+        results = AbyApp(bench, adapters, opts, opts_by_agent=opts_by_agent).run_blocking()
     else:
         sink = PlainSink()
         results = []
         for run_idx in range(args.runs):
             # distinct timestamp per run so run dirs never collide (agent dir already separates agents)
             run_ts = ts if args.runs == 1 else f"{ts}-r{run_idx + 1}"
-            opts = _build_opts(args, mode, run_ts, extra)
             for _name, adapter in adapters:
+                opts = _build_opts(args, mode, run_ts, extra, acceptance_by_agent[_name])
                 try:
                     results.append(run(bench, adapter, opts, observer=sink))
                 except Exception as e:
