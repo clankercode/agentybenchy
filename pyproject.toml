@@ -1,0 +1,23 @@
+[project]
+name = "agentybenchy"
+version = "0.1.0"
+description = "Run question-with-known-answer benchmarks against interactive agent CLIs via tmux."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["textual>=0.60", "rich>=13"]
+dev = ["pytest>=8", "textual>=0.60", "rich>=13"]
+
+[project.scripts]
+aby = "agentybenchy.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+markers = [
+  "integration: requires a real agent CLI and/or network (excluded from default CI)",
+]
+addopts = "-m 'not integration'"
