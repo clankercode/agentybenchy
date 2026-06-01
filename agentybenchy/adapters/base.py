@@ -1,0 +1,54 @@
+# agentybenchy/adapters/base.py
+from __future__ import annotations
+import time
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+from .. import tmux
+
+@runtime_checkable
+class Adapter(Protocol):
+    name: str
+    exit_command: str
+    def command(self, work_dir: Path) -> list[str]: ...
+    def setup(self, work_dir: Path) -> None: ...
+    def capabilities(self) -> set[str]: ...
+    def inject(self, session: str, text: str) -> None: ...
+    def is_idle(self, session: str) -> bool: ...
+    def session_id(self, control_dir: Path, pane_text: str) -> str | None: ...
+    def version(self) -> str: ...
+    def env(self) -> dict: ...        # extra env for the launched process (BaseAdapter default: {})
+
+class BaseAdapter:
+    """Concrete defaults shared by real adapters. Subclasses must set name/exit_command
+    and implement command(); everything else has a sensible default."""
+    name: str = "base"
+    exit_command: str = "/exit"
+    idle_probe_interval: float = 1.0
+
+    def command(self, work_dir: Path) -> list[str]:
+        raise NotImplementedError
+
+    def setup(self, work_dir: Path) -> None:
+        return None
+
+    def capabilities(self) -> set[str]:
+        return set()
+
+    def inject(self, session: str, text: str) -> None:
+        tmux.inject(session, text)
+
+    def is_idle(self, session: str) -> bool:
+        """Heuristic: pane unchanged across a short interval => idle (no streaming/tool output)."""
+        a = tmux.capture_pane(session)
+        time.sleep(self.idle_probe_interval)
+        b = tmux.capture_pane(session)
+        return a == b
+
+    def session_id(self, control_dir: Path, pane_text: str) -> str | None:
+        return None
+
+    def version(self) -> str:
+        return "unknown"
+
+    def env(self) -> dict:
+        return {}
