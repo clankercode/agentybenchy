@@ -19,3 +19,10 @@ test-real:
 
 check-adapter agent:
     .venv/bin/aby check-adapter {{agent}}
+
+# launch the live Textual TUI against a tiny built-in demo benchmark (fake agent; needs tmux, no cost)
+# pass extra flags through, e.g. `just demo --plain` or `just demo --skip-acceptance`
+demo *ARGS:
+    .venv/bin/aby run agentybenchy.demo:build --agent fake \
+      --fake-plan "$(.venv/bin/python -c 'import agentybenchy.demo as d, json; print(json.dumps(d.fake_plan()))')" \
+      {{ARGS}}
