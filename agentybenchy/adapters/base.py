@@ -24,6 +24,7 @@ class BaseAdapter:
     name: str = "base"
     exit_command: str = "/exit"
     idle_probe_interval: float = 1.0
+    boot_wait: float = 0.0          # seconds to let the CLI boot before the first inject (real CLIs override)
 
     def command(self, work_dir: Path) -> list[str]:
         raise NotImplementedError

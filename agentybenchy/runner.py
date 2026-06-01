@@ -169,6 +169,24 @@ def _launch(adapter, work_dir: Path, name: str, meta: dict):
     meta["tmux_session"] = name
     tmux.new_session(name, cwd=work_dir, argv=argv, env=adapter.env() or None)
 
+def _await_boot(adapter, name: str, now, sleep, *, timeout: float = 45.0, poll: float = 0.5):
+    """Let the agent CLI finish booting before the FIRST inject. Real CLIs show a welcome/onboarding
+    screen for several seconds; injecting the kickoff into a not-yet-ready UI leaves it unsubmitted.
+    Waits the adapter's `boot_wait`, then until the pane goes quiescent (is_idle) or `timeout`.
+    Adapters with boot_wait<=0 (fake/instant) return immediately, so tests stay fast."""
+    bw = float(getattr(adapter, "boot_wait", 0.0) or 0.0)
+    if bw <= 0:
+        return
+    sleep(bw)
+    start = now()
+    while now() - start < timeout:
+        try:
+            if adapter.is_idle(name):
+                return
+        except Exception:
+            return
+        sleep(poll)
+
 def _inject(adapter, name: str, text: str, rp: RunPaths):
     """Record every message we send to the agent (control/prompt.txt audit) then inject it."""
     with rp.prompt.open("a") as f:
@@ -201,6 +219,7 @@ def _run_session(benchmark, adapter, opts, rp, items, meta, now, sleep, wait_for
     stage_attachments(work, items)
     name = _session_name(rp)
     _launch(adapter, work.root, name, meta)
+    _await_boot(adapter, name, now, sleep)
     try:
         _inject(adapter, name, benchmark.render_kickoff({"extra_instructions": opts.extra_instructions}), rp)
         if not wait_for_file(work.ready, timeout=opts.ready_timeout, now=now, sleep=sleep):
@@ -248,6 +267,7 @@ def _run_per_item(benchmark, adapter, opts, rp, items, meta, now, sleep, wait_fo
         stage_attachments(work, [item])
         name = _session_name(rp) + "-" + item.id
         _launch(adapter, work.root, name, meta)
+        _await_boot(adapter, name, now, sleep)
         try:
             _inject(adapter, name, benchmark.render_kickoff({"extra_instructions": opts.extra_instructions}), rp)
             if not wait_for_file(work.ready, timeout=opts.ready_timeout, now=now, sleep=sleep):

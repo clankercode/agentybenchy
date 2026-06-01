@@ -10,6 +10,7 @@ from .base import BaseAdapter
 class ClaudeAdapter(BaseAdapter):
     name = "claude"
     exit_command = "/exit"
+    boot_wait = 6.0                 # claude shows a welcome/onboarding screen for a few seconds
 
     def command(self, work_dir: Path) -> list[str]:
         return ["claude", "--permission-mode", "acceptEdits"]
