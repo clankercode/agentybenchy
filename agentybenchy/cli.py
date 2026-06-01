@@ -76,8 +76,104 @@ def build_parser() -> argparse.ArgumentParser:
                    help="which mode's sentinels the acceptance probe should require")
     c.set_defaults(func=_cmd_check_adapter)
 
-    # `run` is added in a later task.
+    rn = sub.add_parser("run", help="run a benchmark against one or more agents")
+    rn.add_argument("benchmark", help="benchmark factory as module:attr (zero-arg, returns Benchmark)")
+    rn.add_argument("--agent", action="append", required=True, choices=["claude","codex","fake"])
+    rn.add_argument("--mode", choices=["session","per-item"], default=None)
+    rn.add_argument("--final-review", action="store_true")
+    rn.add_argument("--extra-instructions", default="", metavar="FILE",
+                    help="path to a file whose CONTENTS are appended to the kickoff prompt")
+    rn.add_argument("--keep-attachments", action="store_true")
+    rn.add_argument("--runs-base", default="runs")
+    rn.add_argument("--timestamp", default="")
+    rn.add_argument("--reminder-interval", type=float, default=180.0)
+    rn.add_argument("--max-reminders", type=int, default=5)
+    rn.add_argument("--fake-plan", default="[]", help="JSON plan for the fake adapter")
+    rn.add_argument("--runs", type=int, default=1,
+                    help="repeat each agent N times (for variance); reported as separate rows")
+    rn.add_argument("--plain", action="store_true",
+                    help="force the plain line sink instead of the Textual TUI")
+    rn.set_defaults(func=_cmd_run)
     return p
+
+def _load_benchmark(spec: str):
+    import importlib
+    mod_name, _, attr = spec.partition(":")
+    if not attr:
+        raise SystemExit("benchmark must be module:attr")
+    factory = getattr(importlib.import_module(mod_name), attr)
+    return factory()
+
+def _make_adapter(name: str, fake_plan: str, mode: str = "session"):
+    from .adapters.claude import ClaudeAdapter
+    from .adapters.codex import CodexAdapter
+    from .adapters.fake import FakeAdapter
+    if name == "claude": return ClaudeAdapter()
+    if name == "codex": return CodexAdapter()
+    if name == "fake":
+        import json as _json
+        return FakeAdapter(plan=_json.loads(fake_plan), mode=mode)   # fake must match run mode
+    raise SystemExit(f"unknown agent {name}")
+
+def _read_extra_instructions(path_or_empty: str) -> str:
+    # spec: --extra-instructions FILE -> append the FILE CONTENTS (not the path) to the prompt
+    if not path_or_empty:
+        return ""
+    return Path(path_or_empty).read_text()
+
+def _build_opts(args, mode, ts, extra_instructions):
+    from .runner import RunOptions
+    return RunOptions(mode=mode, final_review=args.final_review,
+                      extra_instructions=extra_instructions,
+                      keep_attachments=args.keep_attachments,
+                      runs_base=Path(args.runs_base), timestamp=ts,
+                      reminder_interval=args.reminder_interval, max_reminders=args.max_reminders)
+
+def _use_tui(args) -> bool:
+    import sys
+    if args.plain or args.runs > 1 or not sys.stdout.isatty():
+        return False                  # multi-run uses the plain+aggregate path (TUI shows one run)
+    try:
+        import textual  # noqa: F401
+        from .tui.app import AbyApp  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+def _cmd_run(args) -> int:
+    import datetime
+    from .runner import run
+    from .observers import PlainSink
+    from .report import aggregate, render_markdown
+    bench = _load_benchmark(args.benchmark)
+    mode = args.mode or getattr(bench, "batching", "session")
+    ts = args.timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    extra = _read_extra_instructions(args.extra_instructions)
+    adapters = [(name, _make_adapter(name, args.fake_plan, mode)) for name in args.agent]
+
+    if _use_tui(args):
+        from .tui.app import AbyApp
+        opts = _build_opts(args, mode, ts, extra)
+        results = AbyApp(bench, adapters, opts).run_blocking()   # launches Textual, returns results
+    else:
+        sink = PlainSink()
+        results = []
+        for run_idx in range(args.runs):
+            # distinct timestamp per run so run dirs never collide (agent dir already separates agents)
+            run_ts = ts if args.runs == 1 else f"{ts}-r{run_idx + 1}"
+            opts = _build_opts(args, mode, run_ts, extra)
+            for _name, adapter in adapters:
+                try:
+                    results.append(run(bench, adapter, opts, observer=sink))
+                except Exception as e:
+                    # run() already emitted an `error` event via the sink; don't let one agent's
+                    # failure abort the rest of a multi-agent / multi-run command.
+                    print(f"run failed for {_name}: {e}")
+                    results.append(None)
+
+    results = [r for r in results if r is not None]   # drop failed (None) results before reporting
+    print(render_markdown(aggregate(results)))
+    return 0
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
