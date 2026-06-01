@@ -8,6 +8,7 @@ from .base import BaseAdapter
 class CodexAdapter(BaseAdapter):
     name = "codex"
     exit_command = "/exit"
+    boot_wait = 6.0                 # codex shows a startup/onboarding screen for a few seconds
 
     def command(self, work_dir: Path) -> list[str]:
         return ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "never"]
