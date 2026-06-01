@@ -7,7 +7,7 @@ dependencies = []
 
 [project.optional-dependencies]
 tui = ["textual>=0.60", "rich>=13"]
-dev = ["pytest>=8", "textual>=0.60", "rich>=13"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-textual-snapshot>=1.0", "textual>=0.60", "rich>=13"]
 
 [project.scripts]
 aby = "agentybenchy.cli:main"
@@ -17,6 +17,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
+asyncio_mode = "auto"
 markers = [
   "integration: requires tmux / local subprocess plumbing (no LLM, no cost); excluded from default CI",
   "real_cli: drives a real paid agent CLI end-to-end (costs money); excluded by default, opt-in only",

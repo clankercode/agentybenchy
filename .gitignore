@@ -5,3 +5,4 @@ runs/
 .worktrees/
 dist/
 *.egg-info/
+snapshot_report.html
