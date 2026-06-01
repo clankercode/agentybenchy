@@ -18,6 +18,10 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 markers = [
-  "integration: requires a real agent CLI and/or network (excluded from default CI)",
+  "integration: requires tmux / local subprocess plumbing (no LLM, no cost); excluded from default CI",
+  "real_cli: drives a real paid agent CLI end-to-end (costs money); excluded by default, opt-in only",
 ]
-addopts = "-m 'not integration'"
+# Default run excludes BOTH integration (needs tmux) and real_cli (costs money).
+# Run integration locally with: pytest -m integration
+# Run paid real-CLI tests explicitly with: pytest -m real_cli
+addopts = "-m 'not integration and not real_cli'"
