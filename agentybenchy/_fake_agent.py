@@ -53,6 +53,12 @@ def main():
     first = True
     for _line in sys.stdin:                 # each injected message ends with Enter -> one line
         msg = _line.strip()
+        # Context-reset commands (session-isolated / clear-between mode) are pure no-ops for a fake
+        # agent: a real CLI's /clear or /new wipes context and produces NO answer, so we must NOT let
+        # the line fall through to the answer logic (which would spuriously answer the next item).
+        if msg in ("/clear", "/new"):
+            first = False
+            continue
         if _handle_probe_line(msg):
             first = False
             continue

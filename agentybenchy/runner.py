@@ -315,12 +315,15 @@ def _maybe_reset_between_items(adapter, name: str, rp: RunPaths, opts: RunOption
     until the adapter goes idle) so the reset lands before the next question. Emits a ``reset_injected``
     event tagged with the upcoming item id. No-op (and NO injection) when the flag is OFF or the
     adapter returns None, so existing benches with the flag OFF are byte-for-byte unaffected.
-
-    Scaffold stub: not yet implemented.
     """
-    raise NotImplementedError(
-        "scaffold stub: gate on opts.reset_between_items + adapter.reset_command(); "
-        "inject reset, settle, emit('reset_injected', item_id=next_item_id)")
+    if not opts.reset_between_items:
+        return
+    reset = adapter.reset_command()
+    if reset is None:
+        return
+    _inject(adapter, name, reset, rp)
+    sleep(opts.reset_settle)
+    emit("reset_injected", item_id=next_item_id)
 
 
 def _reminder_text(item) -> str:

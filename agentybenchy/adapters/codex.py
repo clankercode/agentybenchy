@@ -31,13 +31,19 @@ class CodexAdapter(BaseAdapter):
         """Codex launch argv: model + reasoning-effort flags PRECEDE the existing sandbox/approval
         confinement flags. Emits ``-m <model> -c model_reasoning_effort="<effort>"`` so the pilot runs
         gpt-5.5 at the configured reasoning effort while keeping workspace-write + never-approve."""
-        raise NotImplementedError("scaffold stub: emit -m/-c model+reasoning flags + sandbox flags")
+        return [
+            "codex",
+            "-m", self.model,
+            "-c", f'model_reasoning_effort="{self.reasoning_effort}"',
+            "--sandbox", "workspace-write",
+            "--ask-for-approval", "never",
+        ]
 
     def reset_command(self) -> str | None:
         """The context-reset command injected BETWEEN items in session-isolated mode (default
         ``/clear``; configurable to ``/new`` via the ctor). Returns the configured reset command so the
         agent answers each question with a clean context (cross-item + cross-modality isolation)."""
-        raise NotImplementedError("scaffold stub: return self.reset_cmd")
+        return self.reset_cmd
 
     def setup(self, work_dir: Path) -> None:
         return None  # Codex confinement is via flags + cwd; no settings file needed.
