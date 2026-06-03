@@ -36,7 +36,7 @@ def verify(answers_path: Path, schema: dict) -> VerifyReport:
         cid, ans = str(obj["id"]), str(obj["answer"])
         if cid not in allowed_ids:
             errors.append(f"line {n}: unknown id {cid!r}")
-        if ans not in allowed_answers:
+        if "*" not in allowed_answers and ans not in allowed_answers:
             errors.append(f"line {n}: answer {ans!r} not in allowed set")
         seen[cid] = seen.get(cid, 0) + 1
         last[cid] = ans

@@ -99,7 +99,7 @@ def main():
             errors.append(f"line {n}: missing id/answer"); continue
         cid, ans = str(obj["id"]), str(obj["answer"])
         if cid not in allowed_ids: errors.append(f"line {n}: unknown id {cid!r}")
-        if ans not in allowed_answers: errors.append(f"line {n}: bad answer {ans!r}")
+        if "*" not in allowed_answers and ans not in allowed_answers: errors.append(f"line {n}: bad answer {ans!r}")
         seen[cid] = seen.get(cid, 0) + 1; last[cid] = ans
     dups = sorted(c for c,k in seen.items() if k > 1)
     missing = sorted(allowed_ids - set(last))
