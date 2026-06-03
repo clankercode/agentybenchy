@@ -192,6 +192,21 @@ def _await_boot(adapter, name: str, now, sleep, *, timeout: float = 45.0, poll: 
             return
         sleep(poll)
 
+def _await_idle(adapter, name: str, now, sleep, *, timeout: float, poll: float = 0.5) -> bool:
+    """Poll until the agent's pane is idle (its turn has finished) or `timeout` elapses. Returns True
+    if it went idle. Used to gate inter-item operations (reset / next question) so the harness never
+    injects mid-turn — a TUI agent like codex rejects `/clear` and stacks un-submitted pastes if it
+    is still busy. Adapters whose is_idle is trivially True (fake/instant) return immediately."""
+    start = now()
+    while now() - start < timeout:
+        try:
+            if adapter.is_idle(name):
+                return True
+        except Exception:
+            return False
+        sleep(poll)
+    return False
+
 def _inject(adapter, name: str, text: str, rp: RunPaths):
     """Record every message we send to the agent (control/prompt.txt audit) then inject it."""
     with rp.prompt.open("a") as f:
@@ -321,8 +336,14 @@ def _maybe_reset_between_items(adapter, name: str, rp: RunPaths, opts: RunOption
     reset = adapter.reset_command()
     if reset is None:
         return
+    # Reset ONLY while the agent is idle: codex refuses `/clear` "while a task is in progress" and the
+    # rejected paste would then stack with the next question in its composer. wait_for_turn already
+    # returns at idle, but re-confirm defensively; then inject the reset and wait for the post-reset
+    # fresh prompt to settle before the caller sends the next question.
+    _await_idle(adapter, name, now, sleep, timeout=30.0)
     _inject(adapter, name, reset, rp)
-    sleep(opts.reset_settle)
+    sleep(opts.reset_settle)                      # let codex begin processing the reset
+    _await_idle(adapter, name, now, sleep, timeout=15.0)   # ...then settle on the cleared prompt
     emit("reset_injected", item_id=next_item_id)
 
 
