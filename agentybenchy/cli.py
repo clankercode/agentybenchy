@@ -88,6 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--timestamp", default="")
     rn.add_argument("--reminder-interval", type=float, default=180.0)
     rn.add_argument("--max-reminders", type=int, default=5)
+    rn.add_argument("--reset-between-items", action="store_true",
+                    help="session-isolated mode: inject the adapter's reset_command (e.g. codex "
+                         "/clear) between items so each question gets a clean context (default OFF)")
     rn.add_argument("--fake-plan", default="[]", help="JSON plan for the fake adapter")
     rn.add_argument("--runs", type=int, default=1,
                     help="repeat each agent N times (for variance); reported as separate rows")
@@ -130,6 +133,7 @@ def _build_opts(args, mode, ts, extra_instructions, acceptance=None):
                       keep_attachments=args.keep_attachments,
                       runs_base=Path(args.runs_base), timestamp=ts,
                       reminder_interval=args.reminder_interval, max_reminders=args.max_reminders,
+                      reset_between_items=getattr(args, "reset_between_items", False),
                       acceptance=acceptance)
 
 def _adapter_acceptance(args, adapters, mode: str) -> dict[str, dict]:

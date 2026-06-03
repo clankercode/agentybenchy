@@ -15,6 +15,7 @@ class Adapter(Protocol):
     def inject(self, session: str, text: str) -> None: ...
     def is_idle(self, session: str) -> bool: ...
     def session_id(self, control_dir: Path, pane_text: str) -> str | None: ...
+    def reset_command(self) -> str | None: ...   # context-reset cmd for session-isolated mode (or None)
     def version(self) -> str: ...
     def env(self) -> dict: ...        # extra env for the launched process (BaseAdapter default: {})
 
@@ -46,6 +47,13 @@ class BaseAdapter:
         return a == b
 
     def session_id(self, control_dir: Path, pane_text: str) -> str | None:
+        return None
+
+    def reset_command(self) -> str | None:
+        """Command to RESET the agent's context between items in session-isolated mode, or ``None`` if
+        the adapter has no in-session reset (the default; claude/fake unless configured). When the
+        runner's ``reset_between_items`` flag is ON and this returns a non-None string, the runner
+        injects it as its own input between consecutive items so each question gets a clean context."""
         return None
 
     def version(self) -> str:

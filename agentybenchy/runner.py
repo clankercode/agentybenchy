@@ -24,6 +24,11 @@ class RunOptions:
     ready_timeout: float = 120.0
     final_review_timeout: float = 600.0
     acceptance: dict | None = None
+    # OPT-IN session-isolation: in session mode, inject the adapter's reset_command() BETWEEN items so
+    # each question is answered with a clean context (cross-item + cross-modality isolation for the
+    # dissociation pilot). Default OFF -> existing benches (iq, gears) are byte-for-byte unaffected.
+    reset_between_items: bool = False
+    reset_settle: float = 1.0   # seconds to let the reset settle before the next question is injected
 
 def _clock():
     return time.monotonic, time.sleep
@@ -226,7 +231,9 @@ def _run_session(benchmark, adapter, opts, rp, items, meta, now, sleep, wait_for
             raise RuntimeError(f"agent {adapter.name!r} did not become ready within "
                                f"{opts.ready_timeout}s (no `ready` file)")
         emit("ready")
-        for item in items:
+        for idx, item in enumerate(items):
+            if idx > 0:
+                _maybe_reset_between_items(adapter, name, rp, opts, now, sleep, emit, item.id)
             _inject(adapter, name, benchmark.render_question(item), rp)
             emit("question_sent", item_id=item.id)
             reminders_fired = {"n": 0}
@@ -297,6 +304,24 @@ def _run_per_item(benchmark, adapter, opts, rp, items, meta, now, sleep, wait_fo
             _capture_and_kill(adapter, rp, name, meta)
         merged.update(read_answers(work.answers))
     return merged
+
+def _maybe_reset_between_items(adapter, name: str, rp: RunPaths, opts: RunOptions,
+                              now, sleep, emit, next_item_id: str) -> None:
+    """OPT-IN context reset injected BETWEEN consecutive items (session mode only).
+
+    Fires only when ``opts.reset_between_items`` is True AND the adapter exposes a non-None
+    ``reset_command()``. Injects that command (e.g. codex ``/clear``) as its OWN input AFTER the
+    previous item's done-sentinel and BEFORE the next item's question, then waits ``reset_settle`` (or
+    until the adapter goes idle) so the reset lands before the next question. Emits a ``reset_injected``
+    event tagged with the upcoming item id. No-op (and NO injection) when the flag is OFF or the
+    adapter returns None, so existing benches with the flag OFF are byte-for-byte unaffected.
+
+    Scaffold stub: not yet implemented.
+    """
+    raise NotImplementedError(
+        "scaffold stub: gate on opts.reset_between_items + adapter.reset_command(); "
+        "inject reset, settle, emit('reset_injected', item_id=next_item_id)")
+
 
 def _reminder_text(item) -> str:
     return (f"Reminder: for question {item.id}, append one line to answers.jsonl "
