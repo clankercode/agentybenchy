@@ -93,6 +93,11 @@ def run_acceptance(adapter, *, base_dir: Path, mode: str = "session", timeout: f
     name = "aby-accept-" + str(int(time.time()))
     tmux.new_session(name, cwd=work, argv=adapter.command(work), env=adapter.env() or None)
     try:
+        # Let the CLI finish booting before injecting, exactly like the run path's first inject: a real
+        # CLI (codex) shows a welcome/loading screen for several seconds and silently drops input typed
+        # into a not-yet-ready UI, so the probe would be lost and acceptance would hang until `timeout`.
+        from .runner import _await_boot
+        _await_boot(adapter, name, time.monotonic, time.sleep)
         adapter.inject(name, build_probe_instruction(mode))
         deadline = time.monotonic() + timeout
         while not (work / "done").exists() and time.monotonic() < deadline:
