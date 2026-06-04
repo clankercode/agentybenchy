@@ -6,14 +6,32 @@ from pathlib import Path
 def _run(args: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *args], check=True, capture_output=True, text=True, **kw)
 
+# Fixed pane size for the detached session. Generous so a TUI agent (codex) and long pasted prompts
+# render with minimal wrapping -> a cleaner capture-pane for idle/inject detection.
+_PANE_W, _PANE_H = 200, 50
+
+
 def new_session(name: str, cwd: Path, argv: list[str], env: dict | None = None) -> None:
     # -d detached, -s name, -c cwd. Pass per-var -e KEY=VALUE so the env reaches the PANE process
     # (setting env on the tmux *client* does NOT propagate into the pane). -e must precede the
     # command. tmux >= 3.0 supports -e on new-session.
+    #
+    # Fixed -x/-y size + window-size=manual + aggressive-resize=off LOCK the pane so a human ATTACHING
+    # to observe the run does not resize it. A resize sends SIGWINCH to the agent's full-screen TUI,
+    # which reflows/redraws mid-turn -- that scrambles the composer and desyncs our capture-pane idle/
+    # inject detection (it has interrupted live runs). With the pane locked, an attached client just
+    # sees the fixed pane (letterboxed) and the agent never gets a resize. To watch WITHOUT also sending
+    # stray keystrokes into the agent, attach read-only:  tmux attach -r -t <name>.
     env_args: list[str] = []
     for k, v in (env or {}).items():
         env_args += ["-e", f"{k}={v}"]
-    _run(["new-session", "-d", "-s", name, "-c", str(cwd), *env_args, *argv])
+    _run(["new-session", "-d", "-s", name, "-x", str(_PANE_W), "-y", str(_PANE_H),
+          "-c", str(cwd), *env_args, *argv])
+    for opt in (("window-size", "manual"), ("aggressive-resize", "off")):
+        try:
+            _run(["set-option", "-w", "-t", name, *opt])
+        except Exception:
+            pass  # older tmux lacking these options: best-effort, the -x/-y still sets the initial size
 
 def _await_paste_settle(name: str, *, interval: float = 0.2, stable: int = 2, timeout: float = 8.0) -> str:
     """Wait until the pane stops changing after a paste, before pressing Enter; return the quiescent
