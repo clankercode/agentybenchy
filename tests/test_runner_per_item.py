@@ -27,8 +27,10 @@ def test_per_item_isolated_roots(have_tmux, tmp_path):
     bench = TinyBench(items)
     # mode="per-item" tells the fake agent to touch `done` (not turns/) as the per-item completion signal.
     adapter = FakeAdapter(plan=[{"id":"01","answer":"C"}, {"id":"02","answer":"B"}], mode="per-item")
+    # NOTE: default parallel=2 here on purpose — per-item mode must IGNORE --parallel and take the
+    # _run_per_item path (the parallel work-queue runner is a session-mode-only concept).
     opts = RunOptions(mode="per-item", runs_base=tmp_path/"runs", timestamp="20260601T000000Z",
-                      reminder_interval=1.0, max_reminders=3, parallel=1)
+                      reminder_interval=1.0, max_reminders=3, parallel=2)
     result = run(bench, adapter, opts)
     assert result.summary == {"correct": 2, "total": 2}
     root = tmp_path/"runs"/"tinypi"/"fake"/"20260601T000000Z"/"work"/"items"

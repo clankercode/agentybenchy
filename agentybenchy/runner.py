@@ -112,9 +112,12 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
     has_image_attachments = _has_image_attachments(items)
     if has_image_attachments:
         requires_images(adapter)
-    if opts.parallel >= 2:
-        # The supervisor path owns its own run dir, merge, grading, meta, and attachment policy.
-        # `adapter` is the template; parallel builds one adapter PER WORKER (own session + CODEX_HOME).
+    if opts.parallel >= 2 and opts.mode == "session":
+        # The parallel work-queue runner is a SESSION-mode concept: one codex instance per worker, /clear
+        # between items, commit on the turns/<id> sentinel. Per-item mode signals completion via `done`
+        # (no turns/ dir), so it must NEVER take this path — it stays on _run_per_item regardless of N.
+        # The supervisor owns its own run dir, merge, grading, meta, and attachment policy; `adapter` is
+        # the template and parallel builds one adapter PER WORKER (own session + CODEX_HOME).
         from .parallel import run_parallel
         return run_parallel(benchmark, adapter, opts, observer=observer,
                             seq_source=seq_source, emit=emit, now=now, sleep=sleep)

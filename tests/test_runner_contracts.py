@@ -196,3 +196,45 @@ def test_per_item_records_reminder_counts(monkeypatch, tmp_path):
 
     assert answers == {"01": "A"}
     assert meta["reminders"] == {"01": 2}
+
+
+def test_parallel_dispatch_only_for_session_mode(monkeypatch, tmp_path):
+    # The parallel work-queue runner is SESSION-mode-only. Guard: session + parallel>=2 -> run_parallel;
+    # per-item + parallel>=2 -> _run_per_item (NEVER run_parallel, whose turns/<id> commit rule does not
+    # match per-item's `done` sentinel). This is a fast, tmux-free dispatch check.
+    calls = {"parallel": 0, "session": 0, "per_item": 0}
+
+    def fake_parallel(*args, **kwargs):
+        calls["parallel"] += 1
+        from agentybenchy.models import RunResult
+        return RunResult(benchmark="tiny", agent="dummy", results=[], summary={}, meta={})
+
+    def fake_session(benchmark, adapter, opts, rp, items, meta, *args):
+        calls["session"] += 1
+        rp.work_paths().root.mkdir(parents=True, exist_ok=True)
+        rp.work_paths().answers.write_text('{"id":"01","answer":"A"}\n')
+        return {"01": "A"}
+
+    def fake_per_item(benchmark, adapter, opts, rp, items, meta, *args):
+        calls["per_item"] += 1
+        return {"01": "A"}
+
+    import agentybenchy.parallel as parallel_mod
+    monkeypatch.setattr(parallel_mod, "run_parallel", fake_parallel)
+    monkeypatch.setattr(runner_mod, "_run_session", fake_session)
+    monkeypatch.setattr(runner_mod, "_run_per_item", fake_per_item)
+
+    # session + parallel>=2 -> run_parallel
+    run(TinyBench(), DummyAdapter(),
+        RunOptions(mode="session", parallel=2, runs_base=tmp_path / "a", timestamp="T"))
+    assert calls == {"parallel": 1, "session": 0, "per_item": 0}
+
+    # per-item + parallel>=2 -> _run_per_item (NOT run_parallel)
+    run(TinyBench(), DummyAdapter(),
+        RunOptions(mode="per-item", parallel=4, runs_base=tmp_path / "b", timestamp="T"))
+    assert calls == {"parallel": 1, "session": 0, "per_item": 1}
+
+    # session + parallel=1 -> _run_session (the unchanged single-session path)
+    run(TinyBench(), DummyAdapter(),
+        RunOptions(mode="session", parallel=1, runs_base=tmp_path / "c", timestamp="T"))
+    assert calls == {"parallel": 1, "session": 1, "per_item": 1}
