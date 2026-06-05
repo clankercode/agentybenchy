@@ -15,11 +15,10 @@ partial lines from dead attempts are dropped. Grade once over the merged file.
 from __future__ import annotations
 import json
 import threading
-import queue as _queue
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import RunResult, AnswerSchema
+from .models import RunResult
 from .answers import read_answers
 from .rundir import create_run, stage_attachments, write_public_artifacts, write_task_json, RunPaths
 from .verify_answers import verify
@@ -70,66 +69,74 @@ class _Claim:
 
 
 class _Coordinator:
-    """All cross-worker mutable state, guarded by one lock. The queue holds ITEMS (not attempts); a
-    worker claims an item, runs it, and on commit records `committed[id]`. Termination = queue empty AND
-    no in-flight claim (the `_in_flight` counter), signalled by `_done`."""
+    """All cross-worker mutable state, guarded by ONE lock. The queue holds ITEMS (not attempts); a
+    worker claims an item, runs it, and on commit records the committed attempt. Termination = queue
+    empty AND no in-flight claim, signalled by `_done`.
+
+    Claiming pulls the item AND increments the in-flight counter inside the SAME critical section (a
+    plain list under the lock — not a blocking queue.Queue), so there is no window where the last item
+    has been removed from the queue but not yet counted in-flight. That closes the early-termination race
+    where a peer could observe (queue empty && in_flight==0) between a get() and its increment."""
 
     def __init__(self, items, item_retries: int):
-        self._lock = threading.Lock()
-        self._q: "_queue.Queue" = _queue.Queue()
+        self._cond = threading.Condition(threading.Lock())
+        self._pending: list = list(items)              # deterministic initial order (caller-seeded)
         self._item_retries = item_retries
         self._attempts: dict[str, int] = {}            # id -> attempts started
-        self.committed: dict[str, tuple[int, int]] = {}  # id -> (worker_k, attempt)
+        # id -> list of committed attempts (worker_k, attempt). A LIST (not a scalar) so a pathological
+        # double-commit is PRESERVED for the qkey checker, never silently collapsed.
+        self.committed: dict[str, list[tuple[int, int]]] = {}
         self.failures: list[str] = []                  # ids that exhausted the retry budget
         self._in_flight = 0
         self._done = threading.Event()
-        for item in items:                             # deterministic initial order (caller-seeded)
-            self._q.put(item)
 
     def claim(self, worker_k: int) -> _Claim | None:
-        """Pull the next item, recording it as in-flight. Returns None when the run is over (queue empty
-        AND nothing in flight). Blocks briefly otherwise so a worker waits for a peer's possible
-        re-queue rather than spinning."""
-        while True:
-            if self._done.is_set():
-                return None
-            try:
-                item = self._q.get(timeout=0.1)
-            except _queue.Empty:
-                with self._lock:
-                    if self._in_flight == 0 and self._q.empty():
-                        self._done.set()
-                        return None
-                continue
-            with self._lock:
-                self._attempts[item.id] = self._attempts.get(item.id, 0) + 1
-                self._in_flight += 1
-                return _Claim(item=item, attempt=self._attempts[item.id])
+        """Pull the next item AND mark it in-flight atomically. Returns None when the run is over (queue
+        empty AND nothing in flight). Otherwise blocks until an item is available or the run ends — a
+        worker waits for a peer's possible re-queue rather than spinning or terminating early."""
+        with self._cond:
+            while True:
+                if self._done.is_set():
+                    return None
+                if self._pending:
+                    item = self._pending.pop(0)
+                    self._attempts[item.id] = self._attempts.get(item.id, 0) + 1
+                    self._in_flight += 1
+                    return _Claim(item=item, attempt=self._attempts[item.id])
+                if self._in_flight == 0:
+                    # nothing queued AND nothing being worked -> the run is genuinely complete
+                    self._done.set()
+                    self._cond.notify_all()
+                    return None
+                # items are still in flight: another worker may re-queue one. Wait to be woken.
+                self._cond.wait(timeout=0.5)
 
     def commit(self, worker_k: int, claim: _Claim) -> None:
-        """Record this worker's committed attempt for the item and clear the in-flight slot. Only the
-        worker that observed its OWN commit calls this, so the committed attempt is unique by construction
-        (re-queued items were never committed)."""
-        with self._lock:
-            self.committed[claim.item.id] = (worker_k, claim.attempt)
+        """Record this worker's committed attempt for the item and clear the in-flight slot. Append (do
+        not overwrite) so a pathological second commit for the same id is preserved, not hidden."""
+        with self._cond:
+            self.committed.setdefault(claim.item.id, []).append((worker_k, claim.attempt))
             self._finish_claim_locked()
 
     def requeue_or_fail(self, claim: _Claim) -> bool:
         """A claimed-but-uncommitted item died. Re-queue it if the per-ITEM retry budget remains; else
         record a failure. Returns True if re-queued. Clears the in-flight slot either way."""
-        with self._lock:
+        with self._cond:
             if self._attempts.get(claim.item.id, 0) >= self._item_retries:
                 self.failures.append(claim.item.id)
                 self._finish_claim_locked()
                 return False
-            self._q.put(claim.item)
+            self._pending.append(claim.item)
             self._finish_claim_locked()
             return True
 
     def _finish_claim_locked(self) -> None:
+        # MUST be called while holding self._cond. Decrement in-flight, then wake waiters so a worker
+        # blocked in claim() re-evaluates (a re-queue to wake on, or the terminal condition to exit on).
         self._in_flight -= 1
-        if self._in_flight == 0 and self._q.empty():
+        if self._in_flight == 0 and not self._pending:
             self._done.set()
+        self._cond.notify_all()
 
 
 # ---- the supervisor ------------------------------------------------------------------------------
@@ -253,15 +260,17 @@ def _resolve_adapter_factory(adapter, rp: RunPaths):
 
 
 def _build_merge(rp: RunPaths, coord: _Coordinator) -> dict[str, str]:
-    """Write `control/answers.merged.jsonl` from the committed attempt's RAW answer line per id (verbatim,
-    not pre-collapsed). Returns the parsed id->answer for convenience."""
+    """Write `control/answers.merged.jsonl` from each committed attempt's RAW answer line (verbatim, not
+    pre-collapsed). Normally exactly one committed attempt exists per id; if a pathological second commit
+    ever occurs, BOTH raw lines are emitted so the qkey integrity checker surfaces the dup-conflict
+    instead of it being hidden. Returns the parsed id->answer for convenience."""
     lines: list[str] = []
     for item_id in sorted(coord.committed):
-        worker_k, _attempt = coord.committed[item_id]
-        work = rp.worker_paths(worker_k).work
-        line = _answer_line(work, item_id)
-        if line is not None:
-            lines.append(line)
+        for worker_k, _attempt in coord.committed[item_id]:
+            work = rp.worker_paths(worker_k).work
+            line = _answer_line(work, item_id)
+            if line is not None:
+                lines.append(line)
     rp.merged_answers.parent.mkdir(parents=True, exist_ok=True)
     rp.merged_answers.write_text(("\n".join(lines) + "\n") if lines else "")
     return read_answers(rp.merged_answers)
@@ -297,15 +306,26 @@ def _worker_loop(k, benchmark, factory, opts, rp, schema, coord,
             if started_first:
                 _maybe_reset(adapter, session, rp, opts, now, sleep)
             started_first = True
-            outcome = _attempt_item(adapter, session, work, rp, benchmark, item, opts,
-                                    _inject, emit, now, sleep, meta, meta_lock, k)
+            _attempt_item(adapter, session, work, rp, benchmark, item, opts,
+                          _inject, emit, now, sleep, meta, meta_lock, k)
         except Exception:
-            outcome = "dead"
+            pass   # the on-disk commit check below — not the outcome — decides commit vs re-queue
 
-        if outcome == "committed" and _committed(work, item.id):
+        # The COMMIT DECISION is driven by the on-disk sentinel-commit state, never by the watch outcome:
+        # if the agent wrote the answer + turns/<id> and THEN died (death observed in the next poll), the
+        # item IS committed and must be honored exactly once — not re-queued. Only a genuinely
+        # uncommitted (partial/never-answered) attempt is re-queued.
+        if _committed(work, item.id):
             coord.commit(k, claim)
             ans = read_answers(work.answers).get(item.id)
             emit("answer_received", item_id=item.id, answer=ans)
+            # Honored exactly once. If the agent committed THEN died, the session is gone — relaunch now
+            # so the next claimed item starts on a live session (no wasted re-queue of a fresh item).
+            if _safe_dead(adapter, session):
+                if not _relaunch(adapter, work, session, rp, schema, benchmark, opts, meta, meta_lock,
+                                 _await_boot, _inject, wait_for_file, now, sleep, emit, k):
+                    break
+                started_first = False
         else:
             # never-committed: re-queue (if budget) and relaunch this worker's session before resuming.
             # `coord.failures` (set under the coordinator lock) is the canonical failure list, written to
@@ -314,15 +334,30 @@ def _worker_loop(k, benchmark, factory, opts, rp, schema, coord,
             emit("worker_died", worker=k, item_id=item.id, requeued=requeued)
             if not requeued:
                 emit("question_failed", item_id=item.id)
-            _teardown(session)
-            booted = _launch_worker(adapter, work, session, rp, schema, benchmark, opts, meta,
-                                    meta_lock, _await_boot, _inject, wait_for_file, now, sleep, emit, k)
-            if not booted:
+            if not _relaunch(adapter, work, session, rp, schema, benchmark, opts, meta, meta_lock,
+                             _await_boot, _inject, wait_for_file, now, sleep, emit, k):
                 break
             started_first = False
     _teardown(session)
     _state_json(wpaths.state, session=session, current_item=None, phase="done",
                 started_at=opts.timestamp, answered=sorted(coord.committed))
+
+
+def _relaunch(adapter, work, session, rp, schema, benchmark, opts, meta, meta_lock,
+              _await_boot, _inject, wait_for_file, now, sleep, emit, k) -> bool:
+    """Tear the worker's (possibly dead) session down and bring up a fresh one. The work dir's
+    answers.jsonl + turns/ (committed history) are PRESERVED — only schema/verifier/attachments are
+    re-staged. Returns True if the fresh session reached `ready`."""
+    _teardown(session)
+    return _launch_worker(adapter, work, session, rp, schema, benchmark, opts, meta, meta_lock,
+                          _await_boot, _inject, wait_for_file, now, sleep, emit, k)
+
+
+def _safe_dead(adapter, session) -> bool:
+    try:
+        return adapter.is_dead(session)
+    except Exception:
+        return True
 
 
 def _launch_worker(adapter, work, session, rp, schema, benchmark, opts, meta, meta_lock,
@@ -356,20 +391,22 @@ def _launch_worker(adapter, work, session, rp, schema, benchmark, opts, meta, me
 
 
 def _attempt_item(adapter, session, work, rp, benchmark, item, opts, _inject, emit,
-                  now, sleep, meta, meta_lock, k) -> str:
-    """Drive ONE item to a committed turn or death. Injects the question, then polls for commit
-    (sentinel + answer) OR death OR the per-attempt deadline. Returns 'committed' | 'dead' | 'failed'."""
+                  now, sleep, meta, meta_lock, k) -> None:
+    """Inject this item's question and drive the turn until commit / death / deadline. The caller decides
+    commit-vs-requeue from the ON-DISK sentinel-commit state afterward — this function's return is
+    advisory only (so a commit-then-die in the final poll slot is still honored, never re-queued)."""
     _inject(adapter, session, benchmark.render_question(item), rp)
     emit("question_sent", item_id=item.id)
-    return _watch_turn(adapter, session, work, item.id, rp, benchmark, opts,
-                       _inject, emit, now, sleep, meta, meta_lock)
+    _watch_turn(adapter, session, work, item.id, rp, benchmark, opts,
+                _inject, emit, now, sleep, meta, meta_lock)
 
 
 def _watch_turn(adapter, session, work, item_id, rp, benchmark, opts,
                 _inject, emit, now, sleep, meta, meta_lock) -> str:
-    """Poll for commit / death / timeout for one item. Reuses the reminder cadence of `wait_for_turn`
-    (idle-gated reminders) but with a bounded per-attempt deadline + an explicit `is_dead` death check so
-    a dead worker is detected promptly (not after the 24h hard timeout)."""
+    """Poll until this item COMMITS (sentinel + answer on disk), the session DIES, or the per-attempt
+    deadline elapses. Reuses the idle-gated reminder cadence of `wait_for_turn` but adds an explicit
+    `is_dead` check so a dead worker is detected promptly (not after the 24h hard timeout). The return is
+    advisory; the authoritative commit decision is the caller's on-disk `_committed` check."""
     from .runner import _reminder_text
     poll = 0.5
     start = now()

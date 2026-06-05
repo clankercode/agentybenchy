@@ -39,6 +39,9 @@ def main():
     plan = json.loads(Path(os.environ["ABY_FAKE_PLAN"]).read_text())
     death_dir = Path(os.environ["ABY_DEATH_DIR"])
     die_ids = set(x for x in os.environ.get("ABY_DIE_IDS", "").split(",") if x)
+    # "partial" (default): die BEFORE the sentinel (uncommitted partial -> must re-queue). "committed":
+    # die AFTER answer+sentinel (a real commit-then-crash -> must be honored exactly once, NOT re-queued).
+    die_when = os.environ.get("ABY_DIE_WHEN", "partial")
     Path("turns").mkdir(exist_ok=True)
     plan_by_id = {e["id"]: e for e in plan}
     for _line in sys.stdin:
@@ -57,10 +60,11 @@ def main():
             continue
         item_id, answer = nxt["id"], nxt["answer"]
         if item_id in die_ids and _claim_first_attempt(death_dir, item_id):
-            # Write the PARTIAL answer (no sentinel), then DIE: exit so the tmux pane falls to a shell.
             _write_answer(item_id, answer)
+            if die_when == "committed":
+                (Path("turns") / item_id).touch()     # COMMIT (answer + sentinel) ...
             sys.stdout.flush()
-            os._exit(0)
+            os._exit(0)                               # ... then DIE so the pane falls to a shell.
         # Normal completion: answer THEN sentinel (the commit unit of truth).
         _write_answer(item_id, answer)
         (Path("turns") / item_id).touch()

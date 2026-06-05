@@ -32,10 +32,11 @@ class DeathFakeAdapter(BaseAdapter):
     name = "fake"
     exit_command = "/exit"
 
-    def __init__(self, plan, death_dir: Path, die_ids=()):
+    def __init__(self, plan, death_dir: Path, die_ids=(), die_when="partial"):
         self.plan = list(plan)
         self.death_dir = Path(death_dir)
         self.die_ids = list(die_ids)
+        self.die_when = die_when      # "partial" (die before sentinel) | "committed" (die after sentinel)
         self._plan_file = Path(tempfile.mkstemp(suffix="-aby-deathplan.json")[1])
         self._plan_file.write_text(json.dumps(self.plan))
 
@@ -44,6 +45,7 @@ class DeathFakeAdapter(BaseAdapter):
             "ABY_FAKE_PLAN": str(self._plan_file),
             "ABY_DEATH_DIR": str(self.death_dir),
             "ABY_DIE_IDS": ",".join(self.die_ids),
+            "ABY_DIE_WHEN": self.die_when,
         }
 
     def command(self, work_dir: Path) -> list[str]:
@@ -130,6 +132,30 @@ def test_dying_attempt_is_requeued_committed_once_partial_dropped(have_tmux, tmp
     assert read_answers(merged)["02"] == "B"
     # The death marker confirms 02 actually died once and was re-queued.
     assert (death_dir / "died-02").exists()
+
+
+def test_commit_then_die_is_honored_not_requeued(have_tmux, tmp_path):
+    # The flagged race: the agent writes answer + turns/<id> (a real COMMIT) and THEN dies in the same
+    # turn. The on-disk commit must be honored EXACTLY ONCE — not re-queued and re-answered. With a
+    # buggy "outcome==committed" gate this item would be re-queued (a second attempt) on death.
+    items = [Item(id="01", prompt="p1", expected="A"), Item(id="02", prompt="p2", expected="B")]
+    bench = TinyBench(items)
+    death_dir = tmp_path / "deaths_c"
+    adapter = DeathFakeAdapter(plan=[{"id": i.id, "answer": i.expected} for i in items],
+                              death_dir=death_dir, die_ids=["02"], die_when="committed")
+    result = run(bench, adapter, _opts(tmp_path))
+    assert result.summary == {"correct": 2, "total": 2}
+
+    run_root = tmp_path / "runs" / "tiny" / "fake" / "20260601T000000Z"
+    merged = run_root / "control" / "answers.merged.jsonl"
+    lines = [json.loads(ln) for ln in merged.read_text().splitlines() if ln.strip()]
+    ids = [o["id"] for o in lines]
+    assert sorted(ids) == ["01", "02"]
+    assert ids.count("02") == 1                # committed exactly once despite the commit-then-die
+    # 02 was NOT re-attempted: only ONE died-02 marker, and no second attempt ran for it.
+    assert (death_dir / "died-02").exists()
+    meta = json.loads((run_root / "control" / "meta.json").read_text())
+    assert "02" not in meta["failures"]
 
 
 def test_retry_exhaustion_records_failure(have_tmux, tmp_path):
