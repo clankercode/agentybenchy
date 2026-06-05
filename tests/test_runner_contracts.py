@@ -88,6 +88,7 @@ def test_acceptance_gate_failure_stops_before_launch(tmp_path):
         runs_base=tmp_path / "runs",
         timestamp="20260601T000000Z",
         acceptance=acceptance,
+        parallel=1,
     )
 
     with pytest.raises(RuntimeError, match="acceptance gate failed.*can_append_and_sentinel"):
@@ -113,6 +114,7 @@ def test_run_records_provided_acceptance(monkeypatch, tmp_path):
         runs_base=tmp_path / "runs",
         timestamp="20260601T000000Z",
         acceptance=acceptance,
+        parallel=1,
     )
 
     result = run(TinyBench(), DummyAdapter(), opts)
@@ -134,7 +136,7 @@ def test_run_verifies_answers_before_grading(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runner_mod, "_run_session", fake_run_session)
     obs = QueueObserver()
-    opts = RunOptions(runs_base=tmp_path / "runs", timestamp="20260601T000000Z")
+    opts = RunOptions(runs_base=tmp_path / "runs", timestamp="20260601T000000Z", parallel=1)
 
     run(TinyBench(), DummyAdapter(), opts, observer=obs)
 

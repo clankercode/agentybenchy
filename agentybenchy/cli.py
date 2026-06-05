@@ -83,7 +83,17 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--final-review", action="store_true")
     rn.add_argument("--extra-instructions", default="", metavar="FILE",
                     help="path to a file whose CONTENTS are appended to the kickoff prompt")
-    rn.add_argument("--keep-attachments", action="store_true")
+    rn.add_argument("--keep-attachments", action="store_true",
+                    help="DEPRECATED alias for --attachments keep")
+    rn.add_argument("--attachments", choices=["symlink", "keep", "delete"], default="symlink",
+                    help="post-run handling of work-dir image attachments: symlink (default; MOVE to "
+                         "<ts>/images and leave a symlink), keep (leave real copies), delete (rmtree)")
+    rn.add_argument("--parallel", type=int, default=2, metavar="N",
+                    help="run N codex instances in parallel over the item set (1<=N<=4; default 2). "
+                         "N=1 is the single-session path; N>=2 uses the self-healing work-queue runner")
+    rn.add_argument("--item-retries", type=int, default=5, metavar="N",
+                    help="per-ITEM retry budget across workers before an item is recorded as a failure "
+                         "(parallel runs only; default 5)")
     rn.add_argument("--runs-base", default="runs")
     rn.add_argument("--timestamp", default="")
     rn.add_argument("--reminder-interval", type=float, default=180.0)
@@ -128,9 +138,15 @@ def _read_extra_instructions(path_or_empty: str) -> str:
 
 def _build_opts(args, mode, ts, extra_instructions, acceptance=None):
     from .runner import RunOptions
+    # Back-compat: the legacy --keep-attachments flag maps to --attachments keep.
+    attachments = "keep" if args.keep_attachments else getattr(args, "attachments", "symlink")
+    parallel = max(1, min(4, int(getattr(args, "parallel", 2))))
     return RunOptions(mode=mode, final_review=args.final_review,
                       extra_instructions=extra_instructions,
                       keep_attachments=args.keep_attachments,
+                      attachments=attachments,
+                      parallel=parallel,
+                      item_retries=int(getattr(args, "item_retries", 5)),
                       runs_base=Path(args.runs_base), timestamp=ts,
                       reminder_interval=args.reminder_interval, max_reminders=args.max_reminders,
                       reset_between_items=getattr(args, "reset_between_items", False),

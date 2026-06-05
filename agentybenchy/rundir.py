@@ -45,9 +45,35 @@ class RunPaths:
     def pane(self) -> Path: return self.transcript / "pane.txt"
     @property
     def session_jsonl(self) -> Path: return self.transcript / "session.jsonl"
+    @property
+    def merged_answers(self) -> Path:
+        # Canonical committed-only merge: the grading + integrity input (parallel runs build it from
+        # each worker's committed lines; --parallel 1 places a copy/symlink here for a uniform contract).
+        return self.control / "answers.merged.jsonl"
+    @property
+    def images(self) -> Path:
+        # Durable, control-side store for moved work-dir attachments under the `symlink` policy.
+        # Layout: <ts>/images/<item>/<rel>. Shared across workers in a parallel run.
+        return self.root / "images"
+    @property
+    def workers(self) -> Path: return self.root / "workers"
+    def worker_paths(self, worker_k: int) -> WorkerPaths:
+        return WorkerPaths(root=self.workers / str(worker_k))
     def work_paths(self, item_id: str | None = None) -> WorkPaths:
         root = self.work if item_id is None else self.work / "items" / item_id
         return WorkPaths(root=root)
+
+@dataclass(frozen=True)
+class WorkerPaths:
+    """Per-worker directory in a parallel run: its own work dir, isolated CODEX_HOME, and a state.json
+    the TUI reads. The tmux session and CODEX_HOME are bound to this worker via the adapter_factory."""
+    root: Path
+    @property
+    def work(self) -> WorkPaths: return WorkPaths(root=self.root / "work")
+    @property
+    def codex_home(self) -> Path: return self.root / "codex_home"
+    @property
+    def state(self) -> Path: return self.root / "state.json"
 
 def create_run(base: Path, benchmark: str, agent: str, timestamp: str) -> RunPaths:
     root = Path(base) / benchmark / agent / timestamp

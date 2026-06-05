@@ -32,7 +32,7 @@ def test_session_run_end_to_end(have_tmux, tmp_path):
     bench = TinyBench(items)
     adapter = FakeAdapter(plan=[{"id":"01","answer":"C"}, {"id":"02","answer":"A"}])
     opts = RunOptions(mode="session", runs_base=tmp_path/"runs", timestamp="20260601T000000Z",
-                      reminder_interval=1.0, max_reminders=3)
+                      reminder_interval=1.0, max_reminders=3, parallel=1)
     result = run(bench, adapter, opts)
     assert result.summary == {"correct": 2, "total": 2}
     # result.json written under control/
@@ -57,7 +57,7 @@ def test_session_run_emits_event_stream(have_tmux, tmp_path):
     adapter = FakeAdapter(plan=[{"id":"01","answer":"C"}])
     obs = QueueObserver()
     opts = RunOptions(mode="session", runs_base=tmp_path/"runs", timestamp="20260601T000000Z",
-                      reminder_interval=1.0, max_reminders=3)
+                      reminder_interval=1.0, max_reminders=3, parallel=1)
     run(bench, adapter, opts, observer=obs)
     kinds = [e.kind for e in obs.events]
     for expected in ["run_started", "agent_started", "ready", "question_sent",

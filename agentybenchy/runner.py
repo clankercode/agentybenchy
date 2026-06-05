@@ -7,7 +7,8 @@ from .models import RunResult, AnswerSchema
 from .answers import read_answers
 from .events import RunEvent
 from .observers import NullObserver
-from .rundir import create_run, stage_attachments, write_public_artifacts, write_task_json, RunPaths
+from .rundir import (create_run, stage_attachments, write_public_artifacts, write_task_json,
+                     RunPaths, WorkPaths)
 from .verify_answers import verify
 from . import tmux
 
@@ -29,6 +30,18 @@ class RunOptions:
     # dissociation pilot). Default OFF -> existing benches (iq, gears) are byte-for-byte unaffected.
     reset_between_items: bool = False
     reset_settle: float = 1.0   # seconds to let the reset settle before the next question is injected
+    # POST-RUN attachment handling (Phase D). "symlink" (default): MOVE each work-dir attachment to the
+    # durable control-side store <ts>/images/<item>/<rel> then leave a symlink at the work-dir path.
+    # "keep": leave the real work-dir copies (the old --keep-attachments). "delete": rmtree (old default).
+    attachments: str = "symlink"
+    # PARALLEL work-queue runner (Phase A). parallel>=2 -> the supervisor path (parallel.run_parallel);
+    # parallel==1 -> the existing single-session path UNCHANGED. item_retries is the per-ITEM retry budget.
+    parallel: int = 2
+    item_retries: int = 5
+    # Per-attempt deadline for a parallel item to COMMIT (sentinel + answer). No commit within this
+    # bound is treated as worker death -> re-queue + relaunch (so a hung codex never wedges a worker for
+    # the 24h hard timeout). Only used on the parallel path.
+    item_turn_timeout: float = 1800.0
 
 def _clock():
     return time.monotonic, time.sleep
@@ -99,6 +112,12 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
     has_image_attachments = _has_image_attachments(items)
     if has_image_attachments:
         requires_images(adapter)
+    if opts.parallel >= 2:
+        # The supervisor path owns its own run dir, merge, grading, meta, and attachment policy.
+        # `adapter` is the template; parallel builds one adapter PER WORKER (own session + CODEX_HOME).
+        from .parallel import run_parallel
+        return run_parallel(benchmark, adapter, opts, observer=observer,
+                            seq_source=seq_source, emit=emit, now=now, sleep=sleep)
     rp = create_run(opts.runs_base, benchmark.name, adapter.name, opts.timestamp)
     write_task_json(rp, items, extra_instructions=opts.extra_instructions)
     acceptance = dict(opts.acceptance) if opts.acceptance is not None else {"status": "not-run"}
@@ -149,8 +168,7 @@ def run(benchmark, adapter, opts: RunOptions, observer=None, seq_source=None) ->
     rp.meta.write_text(json.dumps(meta, indent=2))
     emit("run_finished", summary=summary)
 
-    if not opts.keep_attachments:
-        _remove_attachments(rp, items, opts)
+    apply_attachment_policy(rp, items, opts)
 
     return RunResult(benchmark=benchmark.name, agent=adapter.name,
                      results=results, summary=summary, meta=meta)
@@ -359,10 +377,58 @@ def _final_review_text() -> str:
     return ("All questions sent. Review every answer in answers.jsonl, change any by appending "
             "corrected lines (last line per id wins), then `touch done` when finished.")
 
-def _remove_attachments(rp: RunPaths, items, opts):
-    import shutil
-    roots = [rp.work_paths().attachments] if opts.mode == "session" else \
-            [rp.work_paths(i.id).attachments for i in items]
-    for d in roots:
-        if d.exists():
-            shutil.rmtree(d, ignore_errors=True)
+def attachment_policy(opts: RunOptions) -> str:
+    """Resolve the effective post-run attachment policy. The legacy ``--keep-attachments`` flag maps to
+    ``keep`` (back-compat); otherwise ``opts.attachments`` governs (default ``symlink``)."""
+    if opts.keep_attachments:
+        return "keep"
+    policy = opts.attachments
+    if policy not in ("symlink", "keep", "delete"):
+        raise ValueError(f"unknown attachments policy {policy!r}")
+    return policy
+
+
+def _work_roots_for_mode(rp: RunPaths, items, opts) -> list[tuple[Path, list]]:
+    """The (work_root, items-staged-there) pairs whose attachments the policy governs for THIS mode.
+    session: one root holds every item. per-item: one isolated root per item."""
+    if opts.mode == "session":
+        return [(rp.work_paths().root, list(items))]
+    return [(rp.work_paths(i.id).root, [i]) for i in items]
+
+
+def apply_attachment_policy(rp: RunPaths, items, opts: RunOptions) -> None:
+    """Post-run handling of the staged work-dir attachments, governed by ``attachment_policy(opts)``.
+
+    keep: leave the real work-dir copies untouched. delete: rmtree the work-dir attachment dirs.
+    symlink: MOVE each staged attachment to the durable control-side store ``<ts>/images/<item>/<rel>``
+    then drop a symlink at the original work-dir path -> the durable copy (real files during the run,
+    inspectable symlinks after, with the real bytes outside the agent-writable work tree)."""
+    apply_attachment_policy_for_roots(rp, _work_roots_for_mode(rp, items, opts),
+                                      attachment_policy(opts))
+
+
+def apply_attachment_policy_for_roots(rp: RunPaths, roots: list[tuple[Path, list]], policy: str) -> None:
+    """Apply ``policy`` over a list of (work_root, items) pairs. Shared by session/per-item runs and the
+    parallel supervisor (each ``workers/<k>/work`` is one root; all share ``rp.images``)."""
+    if policy == "keep":
+        return
+    if policy == "delete":
+        import shutil
+        for work_root, _items in roots:
+            d = WorkPaths(work_root).attachments
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+        return
+    # symlink: move each staged file to images/<item>/<rel>, leave a symlink at the work-dir path.
+    for work_root, root_items in roots:
+        for item in root_items:
+            for att in item.attachments:
+                src = (Path(work_root) / att.rel)
+                if src.is_symlink() or not src.exists():
+                    continue   # already relocated (idempotent) or never staged
+                dst = rp.images / item.id / att.rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    dst.unlink()
+                src.replace(dst)             # move the real bytes to the durable store
+                src.symlink_to(dst.resolve())   # absolute target so it resolves from any cwd

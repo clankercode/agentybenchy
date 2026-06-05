@@ -23,11 +23,16 @@ class CodexAdapter(BaseAdapter):
         model: str = DEFAULT_MODEL,
         reasoning_effort: str = DEFAULT_REASONING_EFFORT,
         reset_cmd: str = DEFAULT_RESET_COMMAND,
+        codex_home: Path | str | None = None,
     ) -> None:
         # Stored as instance attrs so a pilot can swap model/reasoning/reset without subclassing.
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.reset_cmd = reset_cmd
+        # Per-instance CODEX_HOME for worker isolation: when set, setup() writes the trust entry HERE
+        # (not the ambient $CODEX_HOME) AND env() exports it to the tmux child, so parallel workers each
+        # get their own trust store with no read-modify-write race. None -> honour ambient $CODEX_HOME.
+        self.codex_home = Path(codex_home) if codex_home is not None else None
 
     def command(self, work_dir: Path) -> list[str]:
         """Codex launch argv: model + reasoning-effort flags PRECEDE the existing sandbox/approval
@@ -47,6 +52,13 @@ class CodexAdapter(BaseAdapter):
             "--ask-for-approval", "never",
         ]
 
+    def for_worker(self, codex_home: Path | str) -> "CodexAdapter":
+        """Build a per-worker clone bound to its own CODEX_HOME (parallel isolation), preserving the
+        model/reasoning/reset config. setup() then writes trust into THIS home and env() exports it to
+        the worker's tmux child — no shared-config read-modify-write race across workers."""
+        return CodexAdapter(model=self.model, reasoning_effort=self.reasoning_effort,
+                            reset_cmd=self.reset_cmd, codex_home=codex_home)
+
     def reset_command(self) -> str | None:
         """The context-reset command injected BETWEEN items in session-isolated mode (default
         ``/clear``; configurable to ``/new`` via the ctor). Returns the configured reset command so the
@@ -57,11 +69,23 @@ class CodexAdapter(BaseAdapter):
     # touching the user's real [projects.*] entries.
     _TRUST_MARKER = "# agentybenchy-managed-trust (auto; safe to delete)"
 
-    def _codex_config_path(self) -> Path:
-        # Honour $CODEX_HOME (codex's own override; also lets tests redirect to a tmp dir).
+    def _codex_home(self) -> Path:
+        # The adapter's CONFIGURED home wins (worker isolation: trust write must land in the same home
+        # exported to the tmux child); else honour the ambient $CODEX_HOME; else the user's ~/.codex.
+        if self.codex_home is not None:
+            return self.codex_home
         home = os.environ.get("CODEX_HOME")
-        base = Path(home) if home else Path.home() / ".codex"
-        return base / "config.toml"
+        return Path(home) if home else Path.home() / ".codex"
+
+    def _codex_config_path(self) -> Path:
+        return self._codex_home() / "config.toml"
+
+    def env(self) -> dict:
+        # Export the configured CODEX_HOME to the tmux child so codex reads trust from the SAME store
+        # setup() wrote (critical for per-worker isolation). No-op when unset (ambient env used).
+        if self.codex_home is not None:
+            return {"CODEX_HOME": str(self.codex_home)}
+        return {}
 
     def setup(self, work_dir: Path) -> None:
         """Register ``work_dir`` as a TRUSTED codex project before launch.
@@ -121,6 +145,26 @@ class CodexAdapter(BaseAdapter):
         import re
         m = re.search(r"session[ _-]?id[:= ]+([0-9a-fA-F-]{8,})", pane_text)
         return m.group(1) if m else None
+
+    # Shell-prompt signatures: if the pane's last non-blank line looks like a bare shell prompt, codex's
+    # TUI exited and the pane fell back to a shell — the agent is dead even though tmux is still alive.
+    _SHELL_PROMPT = re.compile(r"[$#%❯>]\s*$")
+
+    def is_dead(self, session: str) -> bool:
+        """Codex is dead if its tmux session vanished OR its TUI fell back to a shell prompt (the pane's
+        last non-blank line is a bare prompt) — i.e. codex exited/crashed and a shell is now sitting
+        there. capture-pane is a pure read (no client attach), so this never perturbs a live run."""
+        from .. import tmux
+        if not tmux.has_session(session):
+            return True
+        try:
+            pane = tmux.capture_pane(session)
+        except Exception:
+            return True
+        lines = [ln for ln in pane.splitlines() if ln.strip()]
+        if not lines:
+            return False
+        return bool(self._SHELL_PROMPT.search(lines[-1]))
 
     def version(self) -> str:
         try:

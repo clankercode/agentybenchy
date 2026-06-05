@@ -14,6 +14,7 @@ class Adapter(Protocol):
     def capabilities(self) -> set[str]: ...
     def inject(self, session: str, text: str) -> None: ...
     def is_idle(self, session: str) -> bool: ...
+    def is_dead(self, session: str) -> bool: ...  # session died (re-queue + relaunch); BaseAdapter: tmux gone
     def session_id(self, control_dir: Path, pane_text: str) -> str | None: ...
     def reset_command(self) -> str | None: ...   # context-reset cmd for session-isolated mode (or None)
     def version(self) -> str: ...
@@ -48,6 +49,14 @@ class BaseAdapter:
 
     def session_id(self, control_dir: Path, pane_text: str) -> str | None:
         return None
+
+    def is_dead(self, session: str) -> bool:
+        """Has this agent's session DIED — i.e. can it no longer answer? The parallel supervisor uses
+        this to detect a worker whose in-flight item must be re-queued + the session relaunched.
+        BaseAdapter's signal is the tmux session vanishing (the agent process exited / pane fell to a
+        shell that closed). Real CLIs (codex) override to ALSO catch the pane dropping to a live shell
+        or the boot banner reappearing while the session is technically still alive."""
+        return not tmux.has_session(session)
 
     def reset_command(self) -> str | None:
         """Command to RESET the agent's context between items in session-isolated mode, or ``None`` if

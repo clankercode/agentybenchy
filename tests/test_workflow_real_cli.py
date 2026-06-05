@@ -46,7 +46,7 @@ def test_real_cli_mini_workflow(agent, tmp_path):
     adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter}[agent]()
     bench = MiniImageBench()
     opts = RunOptions(mode="session", runs_base=tmp_path / "runs", timestamp="20260601T000000Z",
-                      reminder_interval=60.0, max_reminders=3)
+                      reminder_interval=60.0, max_reminders=3, parallel=1)
     result = run(bench, adapter, opts, observer=PlainSink())
     # a capable model should get all three trivial letters; require at least 2/3 to tolerate flakiness
     assert result.summary["total"] == 3
